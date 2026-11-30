@@ -86,6 +86,10 @@ export REMAX_LPSTAT="$ROOT/tests/fake-lpstat"
 export REMAX_CUPS_PPD_DIR="$ppd_dir"
 export REMAX_CUPS_STATE="$state"
 export REMAX_SUPPORT_DIR="$support"
+export REMAX_OSASCRIPT="$ROOT/tests/fake-osascript"
+export REMAX_FAKE_PREFS_DIR="$work/prefs"
+mkdir -p "$REMAX_FAKE_PREFS_DIR"
+preset_file="$REMAX_FAKE_PREFS_DIR/com.apple.print.custompresets.forprinter.RemaxSecure.json"
 unset REMAX_FAKE_DROP_ON_O || true
 
 run_install() {
@@ -140,19 +144,39 @@ assert_installed
 grep -q 'Enter Name should show tsiogase' "$work/stdout.txt"
 [[ -f "$support/last-install.txt" ]]
 grep -q '^result=PASS$' "$support/last-install.txt"
-grep -q 'installer 1.2.14' "$work/stdout.txt"
+grep -q 'installer 1.2.15' "$work/stdout.txt"
 grep -q 'driver is already installed' "$work/install.log"
 if grep -q 'Downloading Canon driver package' "$work/install.log"; then
   echo "downloaded a driver even though the PPD was already available" >&2
   exit 1
 fi
 
+grep -q '^PRESETS:     PASS  RemaxSecure Colour 1-Sided (colour, 1-sided) and RemaxSecure B&W 1-Sided (black and white, 1-sided) for erod; RemaxSecure Colour 1-Sided is the starting preset$' "$work/stdout.txt"
+grep -q 'Presets: RemaxSecure Colour 1-Sided or RemaxSecure B&W 1-Sided' "$work/stdout.txt"
+grep -q 'Preset readback: PRESET|RemaxSecure B&W 1-Sided|mono|Gray|None|listed' "$work/install.log"
+python3 - "$preset_file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["v"]
+c = d["RemaxSecure Colour 1-Sided"]["v"]
+b = d["RemaxSecure B&W 1-Sided"]["v"]
+assert c["com.apple.print.preset.id"] == {"t": "str", "v": "RemaxSecure Colour 1-Sided"}
+assert c["com.apple.print.preset.behavior"] == {"t": "int", "v": 0}
+cs, bs = c["com.apple.print.preset.settings"]["v"], b["com.apple.print.preset.settings"]["v"]
+assert (cs["CNColorMode"]["v"], cs["ColorModel"]["v"], cs["CNDuplex"]["v"]) == ("color", "RGB", "None")
+assert (bs["CNColorMode"]["v"], bs["ColorModel"]["v"], bs["CNDuplex"]["v"]) == ("mono", "Gray", "None")
+assert bs["com.apple.print.PrintSettings.PMDuplexing"] == {"t": "int", "v": 1}
+info = [e["v"]["PresetName"]["v"] for e in d["com.apple.print.customPresetsInfo"]["v"]]
+assert info == ["RemaxSecure Colour 1-Sided", "RemaxSecure B&W 1-Sided"], info
+assert d["com.apple.print.lastPresetUsedPref"]["v"] == "RemaxSecure Colour 1-Sided"
+assert d["com.apple.print.lastPresetUsedPrefType"] == {"t": "int", "v": 3}
+PY
+
 echo "=== install via stdin pipe (curl | sudo bash layout) ==="
 export REMAX_LOG="$work/install-stdin.log"
 cat "$isolated/install-mac.sh" | bash >"$work/stdout.txt"
 assert_report "$work/stdout.txt"
 assert_installed
-grep -q 'installer 1.2.14' "$work/stdout.txt"
+grep -q 'installer 1.2.15' "$work/stdout.txt"
 
 echo "=== verify ==="
 export REMAX_LOG="$work/verify.log"
@@ -164,6 +188,46 @@ echo "=== idempotent install via repo copy (lib/canon_ppd.pl) ==="
 run_install "$ROOT/install-mac.sh" "$work/install-again.log"
 assert_report "$work/stdout.txt"
 assert_installed
+
+echo "=== presets merge into an existing presets file ==="
+cat > "$preset_file" <<'JSON'
+{"t":"dict","v":{
+ "Ethan Draft":{"t":"dict","v":{"com.apple.print.preset.id":{"t":"str","v":"Ethan Draft"},"com.apple.print.preset.behavior":{"t":"int","v":0},"com.apple.print.preset.settings":{"t":"dict","v":{"CNDuplex":{"t":"str","v":"DuplexFront"},"com.apple.print.preset.Scaling":{"t":"real","v":100}}}}},
+ "com.apple.print.customPresetsInfo":{"t":"arr","v":[{"t":"dict","v":{"PresetBehavior":{"t":"int","v":0},"PresetName":{"t":"str","v":"Ethan Draft"}}}]},
+ "com.apple.print.lastPresetUsedPref":{"t":"str","v":"Ethan Draft"},
+ "com.apple.print.lastPresetUsedPrefType":{"t":"int","v":3}
+}}
+JSON
+run_install "$isolated/install-mac.sh" "$work/install-merge.log"
+assert_report "$work/stdout.txt"
+grep -q '^PRESETS:     PASS .*existing last-used preset kept$' "$work/stdout.txt"
+run_install "$isolated/install-mac.sh" "$work/install-merge2.log"
+grep -q '^PRESETS:     PASS' "$work/stdout.txt"
+python3 - "$preset_file" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))["v"]
+assert d["Ethan Draft"]["v"]["com.apple.print.preset.settings"]["v"]["CNDuplex"]["v"] == "DuplexFront"
+assert d["Ethan Draft"]["v"]["com.apple.print.preset.settings"]["v"]["com.apple.print.preset.Scaling"] == {"t": "real", "v": 100}
+info = [e["v"]["PresetName"]["v"] for e in d["com.apple.print.customPresetsInfo"]["v"]]
+assert info == ["Ethan Draft", "RemaxSecure Colour 1-Sided", "RemaxSecure B&W 1-Sided"], info
+names = [e["v"] for e in d["com.apple.print.customPresetNames"]["v"]]
+assert names == ["RemaxSecure Colour 1-Sided", "RemaxSecure B&W 1-Sided"], names
+assert d["com.apple.print.lastPresetUsedPref"]["v"] == "Ethan Draft"
+PY
+
+echo "=== REMAX_NO_PRESETS=1 skips presets ==="
+export REMAX_NO_PRESETS=1
+run_install "$isolated/install-mac.sh" "$work/install-nopresets.log"
+unset REMAX_NO_PRESETS
+assert_report "$work/stdout.txt"
+grep -q '^PRESETS:     SKIP  REMAX_NO_PRESETS=1$' "$work/stdout.txt"
+
+echo "=== a failed preset write does not fail the install ==="
+export REMAX_OSASCRIPT=/bin/false
+run_install "$isolated/install-mac.sh" "$work/install-badosa.log"
+export REMAX_OSASCRIPT="$ROOT/tests/fake-osascript"
+assert_report "$work/stdout.txt"
+grep -q '^PRESETS:     FAIL  could not write' "$work/stdout.txt"
 
 echo "=== repair when lpadmin -o drops defaults ==="
 export REMAX_FAKE_DROP_ON_O=1

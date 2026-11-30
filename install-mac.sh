@@ -32,7 +32,7 @@ fi
 set -u
 set -o pipefail
 
-VERSION="1.2.14"
+VERSION="1.2.15"
 INGEST_URL="https://tickets.rmxofficetools.com/api/public/printer-installs"
 INGEST_KEY_DEFAULT="7ff1e139019beaf03fbacc4dfcd4c3c78b87cb6fb991923e"
 RAW_INSTALL_URL="https://raw.githubusercontent.com/ItsErod/canon-secure-print/main/install-mac.sh"
@@ -92,6 +92,8 @@ D_ENTER="not checked"
 D_QUEUE="not checked"
 D_URI="not checked"
 D_STALE="not checked"
+R_PRESETS="SKIP"
+D_PRESETS="not written (install did not pass)"
 
 on_exit() {
   if [[ -n "${CANON_EMBED_FILE:-}" ]]; then
@@ -156,6 +158,7 @@ report_install() {
   REMAX_STEP_QUEUE="${R_QUEUE:-}" \
   REMAX_STEP_URI="${R_URI:-}" \
   REMAX_STEP_STALE="${R_STALE:-}" \
+  REMAX_STEP_PRESETS="${R_PRESETS:-}" \
   REMAX_REPORT_PRINT_USER="${PRINT_USER:-}" \
   REMAX_REPORT_COMPUTER="$computer" \
   REMAX_REPORT_OS="$os_text" \
@@ -206,6 +209,7 @@ my %steps = (
   QUEUE => $ENV{REMAX_STEP_QUEUE} || '',
   URI => $ENV{REMAX_STEP_URI} || '',
   'STALE QUEUE' => $ENV{REMAX_STEP_STALE} || '',
+  PRESETS => $ENV{REMAX_STEP_PRESETS} || '',
 );
 my $steps_json = '{';
 my $first = 1;
@@ -913,6 +917,8 @@ Remax Secure Printer installer ${VERSION} (macOS, terminal only)
 Environment:
   REMAX_PRINT_USER       Print username (Enter Name). Prompted from /dev/tty if unset.
   REMAX_CONSOLE_USER     Override the console Mac user stored as owner.
+  REMAX_NO_PRESETS       Set to 1 to skip the two print presets.
+  REMAX_OSASCRIPT        Test hook for osascript (presets).
   CANON_PKG_URL_DEFAULT  Package used when CNMCIRAC5235S2 is missing.
                          Default: https://downloads.canon.com/sss2025/drivers/PS_v4.17.22_mac.zip
   REMAX_CANON_PKG_URL    Overrides CANON_PKG_URL_DEFAULT for one run.
@@ -1611,6 +1617,7 @@ print_report() {
   report_line "SIDES:       ${R_SIDES}  ${D_SIDES}"
   report_line "ENTER NAME:  ${R_ENTER}  ${D_ENTER}"
   report_line "STALE QUEUE: ${R_STALE}  ${D_STALE}"
+  report_line "PRESETS:     ${R_PRESETS}  ${D_PRESETS}"
   report_line "Print user:  ${PRINT_USER:-unknown}"
   report_line "Owner:       ${CONSOLE_USER:-unknown}"
   if [[ -n "$FOUND_USER" || -n "$FOUND_OWNER" ]]; then
@@ -1623,6 +1630,9 @@ print_report() {
     report_line "Open Canon CUPS PS Printer Utility, select ${QUEUE}, then User Information."
     report_line "Enter Name should show ${PRINT_USER}. Quit and reopen the utility if it was already running."
     report_line "Nothing in this installer clicks the Utility. It only writes the PPD."
+    if [[ "$R_PRESETS" == "PASS" ]]; then
+      report_line "In the Print dialog, choose ${QUEUE}, then Presets: ${PRESET_COLOUR} or ${PRESET_BW}."
+    fi
   else
     report_line "Install is incomplete. Fix the FAIL lines above and run the installer again."
     report_line "Full log: ${LOG}"
@@ -1663,6 +1673,187 @@ finalize_report() {
   copy_log || true
   REPORT_DONE=1
   exit "$rc"
+}
+
+# macOS print presets for the RemaxSecure queue, written for the console user.
+# They live in ~/Library/Preferences/com.apple.print.custompresets.forprinter.<queue>.plist
+# and are written through cfprefsd (NSUserDefaults persistent domain), so the
+# Print dialog sees them without a reboot. Other presets in that file are kept.
+PRESET_COLOUR="RemaxSecure Colour 1-Sided"
+PRESET_BW="RemaxSecure B&W 1-Sided"
+PRESET_DOMAIN="com.apple.print.custompresets.forprinter.${QUEUE}"
+
+write_presets_js() {
+  cat > "$1" <<'END_REMAX_PRESETS_JS'
+ObjC.import('Foundation');
+
+// Canon iR-ADV C5235/5240 PS PPD keywords: CNColorMode color|mono,
+// ColorModel RGB|Gray, CNDuplex None (1-sided Printing).
+function remaxPresetSpecs(colourName, bwName) {
+  return [
+    { name: colourName, settings: { CNColorMode: 'color', ColorModel: 'RGB', CNDuplex: 'None' } },
+    { name: bwName, settings: { CNColorMode: 'mono', ColorModel: 'Gray', CNDuplex: 'None' } }
+  ];
+}
+
+function remaxNil(o) {
+  return o === undefined || o === null || (typeof o.isNil === 'function' && o.isNil());
+}
+
+function remaxStr(o) {
+  if (remaxNil(o)) return '';
+  var v = o.js;
+  return (typeof v === 'string') ? v : '';
+}
+
+function remaxListed(arr, name, key) {
+  if (remaxNil(arr)) return false;
+  var n = arr.count;
+  for (var i = 0; i < n; i++) {
+    var e = arr.objectAtIndex(i);
+    var v = key ? (remaxNil(e) ? '' : remaxStr(e.objectForKey(key))) : remaxStr(e);
+    if (v === name) return true;
+  }
+  return false;
+}
+
+function remaxWrite(domain, specs) {
+  var ud = $.NSUserDefaults.standardUserDefaults;
+  var cur = ud.persistentDomainForName(domain);
+  var d = remaxNil(cur) ? $.NSMutableDictionary.dictionary : cur.mutableCopy;
+  var info = d.objectForKey('com.apple.print.customPresetsInfo');
+  info = remaxNil(info) ? $.NSMutableArray.array : info.mutableCopy;
+  var names = d.objectForKey('com.apple.print.customPresetNames');
+  names = remaxNil(names) ? $.NSMutableArray.array : names.mutableCopy;
+  specs.forEach(function (s) {
+    var old = d.objectForKey(s.name);
+    var entry = remaxNil(old) ? $.NSMutableDictionary.dictionary : old.mutableCopy;
+    var oldSettings = remaxNil(old) ? null : old.objectForKey('com.apple.print.preset.settings');
+    var settings = remaxNil(oldSettings) ? $.NSMutableDictionary.dictionary : oldSettings.mutableCopy;
+    Object.keys(s.settings).forEach(function (k) {
+      settings.setObjectForKey($(s.settings[k]), k);
+    });
+    settings.setObjectForKey($.NSNumber.numberWithInt(1), 'com.apple.print.PrintSettings.PMDuplexing');
+    entry.setObjectForKey($.NSNumber.numberWithInt(0), 'com.apple.print.preset.behavior');
+    entry.setObjectForKey($(s.name), 'com.apple.print.preset.id');
+    entry.setObjectForKey(settings, 'com.apple.print.preset.settings');
+    d.setObjectForKey(entry, s.name);
+    if (!remaxListed(info, s.name, 'PresetName')) {
+      var e = $.NSMutableDictionary.dictionary;
+      e.setObjectForKey($.NSNumber.numberWithInt(0), 'PresetBehavior');
+      e.setObjectForKey($(s.name), 'PresetName');
+      info.addObject(e);
+    }
+    if (!remaxListed(names, s.name, null)) names.addObject($(s.name));
+  });
+  d.setObjectForKey(info, 'com.apple.print.customPresetsInfo');
+  d.setObjectForKey(names, 'com.apple.print.customPresetNames');
+  var last = remaxStr(d.objectForKey('com.apple.print.lastPresetUsedPref'));
+  var result = 'default-kept ' + (last || 'none');
+  if (!last) {
+    d.setObjectForKey($(specs[0].name), 'com.apple.print.lastPresetUsedPref');
+    d.setObjectForKey($.NSNumber.numberWithInt(3), 'com.apple.print.lastPresetUsedPrefType');
+    result = 'default-set ' + specs[0].name;
+  }
+  ud.setPersistentDomainForName(d, domain);
+  ud.synchronize;
+  return 'WROTE ' + result;
+}
+
+function remaxVerify(domain, specs) {
+  var ud = $.NSUserDefaults.standardUserDefaults;
+  ud.synchronize;
+  var d = ud.persistentDomainForName(domain);
+  var out = [];
+  if (remaxNil(d)) return 'MISSING ' + domain;
+  var info = d.objectForKey('com.apple.print.customPresetsInfo');
+  var names = d.objectForKey('com.apple.print.customPresetNames');
+  specs.forEach(function (s) {
+    var e = d.objectForKey(s.name);
+    var st = remaxNil(e) ? null : e.objectForKey('com.apple.print.preset.settings');
+    var get = function (k) { return remaxNil(st) ? '' : remaxStr(st.objectForKey(k)); };
+    var listed = remaxListed(info, s.name, 'PresetName') && remaxListed(names, s.name, null);
+    out.push(['PRESET', s.name, get('CNColorMode'), get('ColorModel'), get('CNDuplex'), listed ? 'listed' : 'unlisted'].join('|'));
+  });
+  out.push('DEFAULT|' + remaxStr(d.objectForKey('com.apple.print.lastPresetUsedPref')));
+  return out.join('\n');
+}
+
+function run(argv) {
+  var specs = remaxPresetSpecs(argv[2], argv[3]);
+  if (argv[0] === 'write') return remaxWrite(argv[1], specs);
+  return remaxVerify(argv[1], specs);
+}
+END_REMAX_PRESETS_JS
+}
+
+run_as_console_user() {
+  if [[ "${REMAX_TEST_MODE:-}" == "1" ]]; then
+    "$@"
+    return $?
+  fi
+  local uid
+  uid="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+  if [[ -z "$uid" ]]; then
+    return 1
+  fi
+  launchctl asuser "$uid" sudo -u "$CONSOLE_USER" "$@"
+}
+
+install_presets() {
+  local osa js out verify line want_c want_b ok=1 default_note="" n=0
+  if [[ "${REMAX_NO_PRESETS:-}" == "1" ]]; then
+    R_PRESETS="SKIP"
+    D_PRESETS="REMAX_NO_PRESETS=1"
+    say "Skipping print presets (REMAX_NO_PRESETS=1)"
+    return 0
+  fi
+  osa="${REMAX_OSASCRIPT:-/usr/bin/osascript}"
+  if [[ "${REMAX_TEST_MODE:-}" != "1" && ! -x "$osa" ]]; then
+    R_PRESETS="FAIL"
+    D_PRESETS="osascript is not available"
+    say "Print presets not written: ${osa} is missing"
+    return 0
+  fi
+  js="${WORKDIR}/remax-presets.js"
+  write_presets_js "$js"
+  say "Writing print presets '${PRESET_COLOUR}' and '${PRESET_BW}' for ${CONSOLE_USER} (${PRESET_DOMAIN})"
+  if ! out="$(run_as_console_user "$osa" -l JavaScript - write "$PRESET_DOMAIN" "$PRESET_COLOUR" "$PRESET_BW" < "$js" 2>>"$LOG")"; then
+    R_PRESETS="FAIL"
+    D_PRESETS="could not write ${PRESET_DOMAIN} for ${CONSOLE_USER}. See ${LOG}"
+    say "Print presets write failed"
+    return 0
+  fi
+  say "Print presets write result: ${out}"
+  case "$out" in
+    "WROTE default-set "*) default_note="; ${PRESET_COLOUR} is the starting preset" ;;
+    "WROTE default-kept "*) default_note="; existing last-used preset kept" ;;
+  esac
+  say "Verifying print presets"
+  if ! verify="$(run_as_console_user "$osa" -l JavaScript - verify "$PRESET_DOMAIN" "$PRESET_COLOUR" "$PRESET_BW" < "$js" 2>>"$LOG")"; then
+    R_PRESETS="FAIL"
+    D_PRESETS="could not read back ${PRESET_DOMAIN}. See ${LOG}"
+    return 0
+  fi
+  want_c="PRESET|${PRESET_COLOUR}|color|RGB|None|listed"
+  want_b="PRESET|${PRESET_BW}|mono|Gray|None|listed"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    say "Preset readback: ${line}"
+    if [[ "$line" == "$want_c" || "$line" == "$want_b" ]]; then
+      n=$((n + 1))
+    elif [[ "$line" == PRESET\|* || "$line" == MISSING* ]]; then
+      ok=0
+    fi
+  done <<< "$verify"
+  if [[ "$ok" == "1" && "$n" -eq 2 ]]; then
+    R_PRESETS="PASS"
+    D_PRESETS="${PRESET_COLOUR} (colour, 1-sided) and ${PRESET_BW} (black and white, 1-sided) for ${CONSOLE_USER}${default_note}"
+  else
+    R_PRESETS="FAIL"
+    D_PRESETS="preset readback did not match. See ${LOG}"
+  fi
+  return 0
 }
 
 run_ppd_verify() {
@@ -1798,6 +1989,7 @@ main_install() {
   run_ppd_verify || true
   refresh_queue_checks || true
   if overall_pass; then
+    install_presets || true
     finalize_report 0
   fi
   finalize_report 1

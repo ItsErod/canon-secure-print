@@ -1,0 +1,15 @@
+#!/bin/bash
+# Stand-in for /usr/bin/osascript used by tests/simulate-install.sh.
+# Runs the JXA presets script from stdin under node with tests/fake-objc.js.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+[[ "${1:-}" == "-l" && "${2:-}" == "JavaScript" && "${3:-}" == "-" ]] || { echo "fake-osascript: unexpected args $*" >&2; exit 2; }
+shift 3
+src="$(mktemp "${TMPDIR:-/tmp}/fake-osa.XXXXXX.js")"
+trap 'rm -f "$src"' EXIT
+{
+  printf "const { \$, ObjC } = require(%s);\n" "'$here/fake-objc.js'"
+  cat
+  printf "\nconst __r = run(JSON.parse(process.env.FAKE_OSA_ARGV));\nif (__r !== undefined) process.stdout.write(String(__r) + '\\\\n');\n"
+} > "$src"
+FAKE_OSA_ARGV="$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' -- "$@")" node "$src"
