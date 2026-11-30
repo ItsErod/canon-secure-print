@@ -16,6 +16,15 @@ After a successful Mac install the queue matches all of these:
 
 Enter Name is stored in the queue PPD as Canon-native `*%INFO_PrPr` lines (colon, not `=`). The Canon CUPS PS Printer Utility reads that block. The installer does not automate the Utility.
 
+Mac installer 1.2.15 and later also adds two print presets for the console user after a passing install:
+
+| Preset | Settings |
+| --- | --- |
+| RemaxSecure Colour 1-Sided | `CNColorMode color`, `ColorModel RGB`, `CNDuplex None` |
+| RemaxSecure B&W 1-Sided | `CNColorMode mono`, `ColorModel Gray`, `CNDuplex None` |
+
+They are written through cfprefsd (as that user) into `~/Library/Preferences/com.apple.print.custompresets.forprinter.RemaxSecure.plist`, listed in `com.apple.print.customPresetsInfo` and `com.apple.print.customPresetNames`, and read back before the report line `PRESETS:` is printed. Other presets in that file are kept. The colour preset becomes the starting preset only when no last-used preset is set. A preset problem is reported but does not fail the install. `REMAX_NO_PRESETS=1` skips them. To check: print from any app, choose RemaxSecure, then open **Presets**.
+
 ## Short commands (1.2.14 and later)
 
 The installers are served from our own domain, so a network that cannot resolve `raw.githubusercontent.com` still works. The tickets site proxies the files live from this repo (GitHub raw first, jsDelivr second), so `main` here stays the single source of truth.
